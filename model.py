@@ -22,13 +22,11 @@ class Model(nn.Module):
     
     def forward(self, noisy_input: torch.Tensor, c_noise: torch.Tensor) -> torch.Tensor:
         cond = self.noise_emb(c_noise) # TODO: not used yet
-        print(noisy_input.shape)
-        print(self.map.weight.shape)
-        print(self.map.bias.shape)
         gamma = self.gamma(cond)
+        beta = self.beta(cond)
         x = self.bn(noisy_input)
-        x = x * self.map.weight + self.map.bias
-        x = self.conv_in(noisy_input)
+        x = x * gamma.view(-1, x.shape[1], 1, 1) + beta.view(-1, x.shape[1], 1, 1)
+        x = self.conv_in(x)
         for block in self.blocks:
             x = block(x)
         return self.conv_out(x)
