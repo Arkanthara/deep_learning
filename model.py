@@ -8,7 +8,7 @@ class Model(nn.Module):
         self,
         image_channels: int,
         nb_channels: int,
-        num_blocks: int,
+        nb_blocks: int,
         cond_channels: int,
     ) -> None:
         super().__init__()
@@ -17,7 +17,7 @@ class Model(nn.Module):
         self.gamma = nn.Linear(cond_channels, image_channels)
         self.beta = nn.Linear(cond_channels, image_channels)
         self.conv_in = nn.Conv2d(image_channels, nb_channels, kernel_size=3, padding=1)
-        self.blocks = nn.ModuleList([ResidualBlock(nb_channels) for _ in range(num_blocks)])
+        self.blocks = nn.ModuleList([ResidualBlock(nb_channels) for _ in range(nb_blocks)])
         self.conv_out = nn.Conv2d(nb_channels, image_channels, kernel_size=3, padding=1)
     
     def forward(self, noisy_input: torch.Tensor, c_noise: torch.Tensor) -> torch.Tensor:
