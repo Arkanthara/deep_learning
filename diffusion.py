@@ -9,6 +9,8 @@ from model import Model
 from torchmetrics.image.fid import FrechetInceptionDistance
 import os
 from tqdm.auto import tqdm
+import time
+import math
 
 from data import load_dataset_and_make_dataloaders
 
@@ -85,9 +87,9 @@ if __name__ == "__main__":
     parser.add_argument("--cond_channels", type = int, default = 64, help = "Number of channels for adding noise information into the model")
     parser.add_argument("--nb_channels", "-c", type = int, default = 64, help = "Number of channels of the model")
     parser.add_argument("--nb_epochs", "-e", type = int, default = 100, help = "Number of epochs")
-    parser.add_argument("--dataset", "-d", type = str, default = "FashionMNIST", choices=["FashionMNIST", "CelebA"], help = "Dataset")
+    parser.add_argument("--dataset_name", "-d", type = str, default = "FashionMNIST", choices=["FashionMNIST", "CelebA"], help = "Dataset")
     parser.add_argument("--nb_workers", "-w", type = int, default = 8, help = "Number of workers used by the CPU")
-    parser.add_argument("--generate", "-g", type = bool, default = False, action="store_true", help = "Generate an image from the trained model")
+    parser.add_argument("--generate", "-g", default = False, action="store_true", help = "Generate an image from the trained model")
     parser.add_argument("--fid_frequency", "-f", type = int, default = 10, help = "FID frequency")
     parser.add_argument("--fid_nb_images", "-i", type = int, default = 1000, help = "Number of images used for computing FID")
 
@@ -108,10 +110,18 @@ if __name__ == "__main__":
     )
     print(f"Image size: {info.image_size}, channels: {info.image_channels}, sigma_data: {info.sigma_data}")
 
+    # Initialize variables
+    nb_epochs_finished = 0
+    checkpoint_name = f'model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.nb_epochs}_checkpoint.pth'
+    output_name = f'model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.nb_epochs}.pth'
+    list_losses = torch.zeros(args.nb_epochs, device=device)
+    sigma_data = info.sigma_data.to(device)
+    training_time = 0
+
     # Generate from model
     if args.generate:
         try:
-            model = torch.load(f'model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.nb_epochs}.pt', device=device)
+            model = torch.load(f'model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.nb_epochs}.pt', map_location=device, weights_only=False)["model"]
             model.eval()
             sigmas = build_sigma_schedule(steps=50, rho=7).to(device)
             x = torch.randn(1, info.image_channels, info.image_size, info.image_size, device=device) * sigmas[0]
@@ -142,17 +152,12 @@ if __name__ == "__main__":
     # Send model to device
     criterion.to(device)
     model.to(device)
-    
-    # Initialize variables
-    nb_epochs_finished = 0
-    checkpoint_name = f'model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.nb_epochs}_checkpoint.pth'
-    list_losses = torch.zeros(args.nb_epochs, device=device)
-    sigma_data = info.sigma_data.to(device)
+
 
     # Initialize FID
     fid = FrechetInceptionDistance(input_img_size=(info.image_channels, info.image_size, info.image_size), reset_real_features=False, normalize=True).to(device)
     fid.persistent(True)  # Keep the real features in memory to avoid recomputing them every time
-    list_fid_scores = torch.zeros(int(args.nb_epochs / args.fid_frequency), device=device)
+    list_fid_scores = torch.zeros(math.ceil(args.nb_epochs / args.fid_frequency) + 1, device=device)
 
     # Load existing checkpoint if exists
     try:
@@ -162,7 +167,13 @@ if __name__ == "__main__":
         nb_epochs_finished = checkpoint["epoch_finished"]
         list_losses = checkpoint["losses"]
         list_fid_scores = checkpoint["fid_scores"]
-        print(f"Model loaded from checkpoint, with {nb_epochs_finished + 1} epochs finished")
+        if len(list_fid_scores) != math.ceil(args.nb_epochs / args.fid_frequency) + 1:
+            tmp = torch.zeros(math.ceil(args.nb_epochs / args.fid_frequency) + 1, device=device)
+            tmp[:len(list_fid_scores)] = list_fid_scores
+            list_fid_scores = tmp
+
+        training_time = checkpoint["training_time"]
+        print(f"Model loaded from checkpoint, with {nb_epochs_finished} epochs finished")
     except FileNotFoundError:
         print("No checkpoint found, starting from scratch")
     except:
@@ -183,6 +194,7 @@ if __name__ == "__main__":
 
     # Train model
     for epoch in tqdm(range(nb_epochs_finished, args.nb_epochs), desc="Epochs"):
+        epoch_start = time.perf_counter()
         model.train()
         epoch_loss = torch.zeros((), device=device)
         epoch_fid = torch.zeros((), device=device)
@@ -221,19 +233,11 @@ if __name__ == "__main__":
             image_count += y.shape[0]
 
         list_losses[epoch] = epoch_loss / image_count
+        training_time += time.perf_counter() - epoch_start
 
-        tqdm.write(f"Epoch {epoch + 1}: mean loss = {list_losses[epoch].item():.5f}")
-        checkpoint = {
-            "model": model.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "epoch_finished": epoch,
-            "losses": list_losses,
-            "fid_scores": list_fid_scores,
-        }
-        torch.save(checkpoint, checkpoint_name)
 
         # Compute FID
-        if epoch % args.fid_frequency == 0:
+        if epoch % args.fid_frequency == 0 or epoch == args.nb_epochs - 1:
             model.eval()
             fid.reset()
             for i in tqdm(range(0, args.fid_nb_images, args.batch_size), desc="Computing FID"):
@@ -246,9 +250,31 @@ if __name__ == "__main__":
                         fake = fake.repeat(1, 3, 1, 1)
                     fid.update(fake, real=False)
             fid_score = fid.compute()
-            list_fid_scores[epoch // args.fid_frequency] = fid_score
+            list_fid_scores[math.ceil(epoch / args.fid_frequency)] = fid_score
             tqdm.write(f"Epoch {epoch}: FID = {fid_score.item():.5f}")
-    torch.save(model, f'model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.nb_epochs}.pt')
+
+
+        # Save checkpoint
+        tqdm.write(f"Epoch {epoch + 1}: mean loss = {list_losses[epoch].item():.5f}")
+        checkpoint = {
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "epoch_finished": epoch + 1,
+            "losses": list_losses,
+            "fid_scores": list_fid_scores,
+            "training_time": training_time,
+        }
+        torch.save(checkpoint, checkpoint_name)
+
+
+    output = {
+        "model": model,
+        "epoch_finished": nb_epochs_finished,
+        "losses": list_losses,
+        "fid_scores": list_fid_scores,
+        "training_time": training_time
+    }
+    torch.save(output, f'model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.nb_epochs}.pt')
 
 
 
