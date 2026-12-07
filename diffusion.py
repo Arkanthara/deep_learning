@@ -82,16 +82,17 @@ if __name__ == "__main__":
     # Arguments from CLI
     parser = argparse.ArgumentParser(description="Diffusion model")
 
-    parser.add_argument("--batch_size", "-b", type = int, default = 64, help = "Batch size")
+    parser.add_argument("--batch_size", "-b", type = int, default = 256, help = "Batch size")
     parser.add_argument("--nb_blocks", "-n", type = int, default = 10, help = "Number of blocks of the model")
     parser.add_argument("--cond_channels", type = int, default = 64, help = "Number of channels for adding noise information into the model")
     parser.add_argument("--nb_channels", "-c", type = int, default = 64, help = "Number of channels of the model")
-    parser.add_argument("--nb_epochs", "-e", type = int, default = 100, help = "Number of epochs")
+    parser.add_argument("--nb_epochs", "-e", type = int, default = 40, help = "Number of epochs")
     parser.add_argument("--dataset_name", "-d", type = str, default = "FashionMNIST", choices=["FashionMNIST", "CelebA"], help = "Dataset")
     parser.add_argument("--nb_workers", "-w", type = int, default = 8, help = "Number of workers used by the CPU")
     parser.add_argument("--generate", "-g", default = False, action="store_true", help = "Generate an image from the trained model")
-    parser.add_argument("--fid_frequency", "-f", type = int, default = 10, help = "FID frequency")
-    parser.add_argument("--fid_nb_images", "-i", type = int, default = 1000, help = "Number of images used for computing FID")
+    parser.add_argument("--fid_frequency", "-f", type = int, default = 5, help = "FID frequency")
+    parser.add_argument("--fid_nb_images", "-i", type = int, default = 10000, help = "Number of images used for computing FID")
+    parser.add_argument("--directory", type = str, default="models", help="Directory where to save the model")
 
 
     args = parser.parse_args()
@@ -112,8 +113,9 @@ if __name__ == "__main__":
 
     # Initialize variables
     nb_epochs_finished = 0
-    checkpoint_name = f'model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.nb_epochs}_checkpoint.pth'
-    output_name = f'model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.nb_epochs}.pth'
+    checkpoint_name = os.path.join(args.directory, f'checkpoint/model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.nb_epochs}_checkpoint.pt')
+    output_name = os.path.join(args.directory, f'model/model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.nb_epochs}.pt')
+    fid_real_name = os.path.join(args.directory, f'fid_real/fid_real_{args.dataset_name}_{args.fid_nb_images}.pt')
     list_losses = torch.zeros(args.nb_epochs, device=device)
     sigma_data = info.sigma_data.to(device)
     training_time = 0
@@ -121,7 +123,7 @@ if __name__ == "__main__":
     # Generate from model
     if args.generate:
         try:
-            model = torch.load(f'model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.nb_epochs}.pt', map_location=device, weights_only=False)["model"]
+            model = torch.load(os.path.join(args.directory, f'models/model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.nb_epochs}.pt', map_location=device, weights_only=False))["model"]
             model.eval()
             sigmas = build_sigma_schedule(steps=50, rho=7).to(device)
             x = torch.randn(1, info.image_channels, info.image_size, info.image_size, device=device) * sigmas[0]
@@ -182,12 +184,13 @@ if __name__ == "__main__":
 
     # Precompute Inception Distance on the real images (computed once)
     try:
-        fid_real = torch.load(f'fid_real_{args.dataset_name}_{args.fid_nb_images}.pth')
+        fid_real = torch.load(fid_real_name)
         print("FID real images loaded from file")
     except FileNotFoundError:
         print("No FID real images found, computing...")
         fid_real = save_fid_real(fid, dl, device, nb_images=args.fid_nb_images)
-        torch.save(fid_real, f'fid_real_{args.dataset_name}_{args.fid_nb_images}.pth')
+        os.makedirs(os.path.dirname(fid_real_name), exist_ok=True)
+        torch.save(fid_real, fid_real_name)
         print("FID real images saved to file")
     finally:
         fid.load_state_dict(fid_real)
@@ -264,7 +267,9 @@ if __name__ == "__main__":
             "fid_scores": list_fid_scores,
             "training_time": training_time,
         }
+        os.makedirs(os.path.dirname(checkpoint_name), exist_ok=True)
         torch.save(checkpoint, checkpoint_name)
+
 
 
     output = {
@@ -272,9 +277,18 @@ if __name__ == "__main__":
         "epoch_finished": nb_epochs_finished,
         "losses": list_losses,
         "fid_scores": list_fid_scores,
-        "training_time": training_time
+        "training_time": training_time,
+        "sigma_data": sigma_data,
+        "dataset_name": args.dataset_name,
+        "cond_channels": args.cond_channels,
+        "nb_channels": args.nb_channels,
+        "nb_epochs": args.nb_epochs,
+        "nb_blocks": args.nb_blocks,
+        "img_channels": info.image_channels,
+        "img_size": info.image_size,
     }
-    torch.save(output, f'model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.nb_epochs}.pt')
+    os.makedirs(os.path.dirname(output_name), exist_ok=True)
+    torch.save(output, output_name)
 
 
 
