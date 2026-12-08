@@ -113,7 +113,7 @@ if __name__ == "__main__":
 
     # Initialize variables
     nb_epochs_finished = 0
-    checkpoint_name = os.path.join(args.directory, f'checkpoint/model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.nb_epochs}_checkpoint.pt')
+    checkpoint_name = os.path.join(args.directory, f'checkpoint/model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_checkpoint.pt')
     output_name = os.path.join(args.directory, f'model/model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.nb_epochs}.pt')
     fid_real_name = os.path.join(args.directory, f'fid_real/fid_real_{args.dataset_name}_{args.fid_nb_images}.pt')
     list_losses = torch.zeros(args.nb_epochs, device=device)
@@ -173,9 +173,14 @@ if __name__ == "__main__":
             tmp = torch.zeros(math.ceil(args.nb_epochs / args.fid_frequency) + 1, device=device)
             tmp[:len(list_fid_scores)] = list_fid_scores
             list_fid_scores = tmp
+        if len(list_losses) != args.nb_epochs:
+            tmp = torch.zeros(args.nb_epochs, device=device)
+            tmp[:len(list_losses)] = list_losses
+            list_losses = tmp
 
         training_time = checkpoint["training_time"]
         print(f"Model loaded from checkpoint, with {nb_epochs_finished} epochs finished")
+        assert nb_epochs_finished <= args.nb_epochs, "Checkpoint has more epochs than the requested number of epochs"
     except FileNotFoundError:
         print("No checkpoint found, starting from scratch")
     except:

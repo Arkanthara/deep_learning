@@ -95,7 +95,7 @@ def plot_model_diffusion(config: dict, steps: int, save_dir: str = None, rho=7, 
         plt.title(f"Step {i + 1}\nSigma: {sigma:.4f}")
         plt.axis("off")
         idx += 1
-    plt.suptitle(f"Diffusion steps for model trained on {config['dataset_name']}\nwith {config['nb_blocks']} blocks, {config['cond_channels']} cond channels, and {config['nb_channels']} channels")
+    plt.suptitle(f"Diffusion steps for model trained on {config['dataset_name']}\nwith {config['nb_epochs']} epochs, {config['nb_blocks']} blocks, {config['cond_channels']} cond channels, and {config['nb_channels']} channels")
     plt.tight_layout()
     if save_dir:
         os.makedirs(save_dir, exist_ok=True)
