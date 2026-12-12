@@ -5,7 +5,8 @@ import argparse
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from model import Model
+from CNN import Model as CNNModel
+from UNet import Model as UNetModel
 from torchmetrics.image.fid import FrechetInceptionDistance
 import os
 from tqdm.auto import tqdm
@@ -43,22 +44,25 @@ def save_fid_real(fid, dl, device, nb_images=10000):
             break
     return fid.state_dict()
 
-def diffusion_step_single(model, x, sigma, sigma_data):
+def diffusion_step_single(model, x, sigma, sigma_data, y=None):
     cin = c_in(sigma, sigma_data)
     cout = c_out(sigma, sigma_data)
     cskip = c_skip(sigma, sigma_data)
     cnoise = c_noise(sigma)
     with torch.no_grad():
-        x_pred = model(x * cin, cnoise.expand(x.shape[0]))
+        if y is not None:
+            x_pred = model(x * cin, cnoise.expand(x.shape[0]), y)
+        else:
+            x_pred = model(x * cin, cnoise.expand(x.shape[0]))
     return x_pred, cout, cskip
 
-def diffusion_step(model, x, sigmas, sigma_data):
+def diffusion_step(model, x, sigmas, sigma_data, y=None):
     gpu = torch.cuda.is_available()
     device = torch.device('cuda:0' if gpu else 'cpu')
 
     for i, sigma in enumerate(sigmas):
         with torch.no_grad():
-            x_pred, cout, cskip = diffusion_step_single(model, x, sigma, sigma_data)
+            x_pred, cout, cskip = diffusion_step_single(model, x, sigma, sigma_data, y)
             x_denoised = cskip * x + cout * x_pred
         d = (x - x_denoised) / sigma
         x = x + d * (sigmas[i + 1] - sigma) if i < len(sigmas) - 1 else x - d * sigma
@@ -83,16 +87,23 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Diffusion model")
 
     parser.add_argument("--batch_size", "-b", type = int, default = 256, help = "Batch size")
-    parser.add_argument("--nb_blocks", "-n", type = int, default = 10, help = "Number of blocks of the model")
-    parser.add_argument("--cond_channels", type = int, default = 64, help = "Number of channels for adding noise information into the model")
+    parser.add_argument("--nb_blocks", "-n", type = int, default = 15, help = "Number of blocks of the model")
+    parser.add_argument("--noise_channels", type = int, default = 64, help = "Number of channels for adding noise information into the model")
     parser.add_argument("--nb_channels", "-c", type = int, default = 64, help = "Number of channels of the model")
-    parser.add_argument("--nb_epochs", "-e", type = int, default = 40, help = "Number of epochs")
-    parser.add_argument("--dataset_name", "-d", type = str, default = "FashionMNIST", choices=["FashionMNIST", "CelebA"], help = "Dataset")
+    parser.add_argument("--nb_epochs", "-e", type = int, default = 1000, help = "Number of epochs")
+    parser.add_argument("--dataset_name", type = str, default = "FashionMNIST", choices=["FashionMNIST", "CelebA"], help = "Dataset")
     parser.add_argument("--nb_workers", "-w", type = int, default = 8, help = "Number of workers used by the CPU")
-    parser.add_argument("--generate", "-g", default = False, action="store_true", help = "Generate an image from the trained model")
-    parser.add_argument("--fid_frequency", "-f", type = int, default = 5, help = "FID frequency")
-    parser.add_argument("--fid_nb_images", "-i", type = int, default = 10000, help = "Number of images used for computing FID")
-    parser.add_argument("--directory", type = str, default="models", help="Directory where to save the model")
+    parser.add_argument("--model", "-m", type = str, help = "Generate an image from the given trained model")
+    parser.add_argument("--fid_frequency", "-f", type = int, default = 25, help = "FID frequency")
+    parser.add_argument("--fid_nb_images", "-i", type = int, default = 5000, help = "Number of images used for computing FID")
+    parser.add_argument("--kernel_size", "-k", type = int, default = 5, help = "Kernel size for the convolutional layers")
+    parser.add_argument("--directory", "-d", type = str, default="models", help="Directory where to save the model")
+    parser.add_argument("--patience", type = int, default=10, help="Patience for early stopping based on loss")
+    parser.add_argument("--target_fid", type = float, default=10.0, help="Target FID score for early stopping")
+    parser.add_argument("--use_grad_norm_clip", default=False, action="store_true", help="Use gradient norm clipping to avoid exploding gradients")
+    parser.add_argument("--model_type", type=str, default="UNet", choices=["CNN", "UNet"], help="Type of model to use: CNN or UNet")
+    parser.add_argument("--fid_batch_size", type=int, default=64, help="Batch size for FID computation")
+    parser.add_argument("--cond_channels", type=int, default=64, help="Number of channels for conditional embedding")
 
 
     args = parser.parse_args()
@@ -113,17 +124,20 @@ if __name__ == "__main__":
 
     # Initialize variables
     nb_epochs_finished = 0
-    checkpoint_name = os.path.join(args.directory, f'checkpoint/model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_checkpoint.pt')
-    output_name = os.path.join(args.directory, f'model/model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.nb_epochs}.pt')
+    best_loss = float('inf')
+    patience_counter = 0
+
+    checkpoint_name = os.path.join(args.directory, f'checkpoint/model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.kernel_size}_{"grad_norm_clip" if args.use_grad_norm_clip else "no_grad_norm_clip"}_checkpoint.pt')
+    output_name = os.path.join(args.directory, f'model/model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.kernel_size}_{"grad_norm_clip" if args.use_grad_norm_clip else "no_grad_norm_clip"}.pt')
     fid_real_name = os.path.join(args.directory, f'fid_real/fid_real_{args.dataset_name}_{args.fid_nb_images}.pt')
-    list_losses = torch.zeros(args.nb_epochs, device=device)
+    list_losses = []
     sigma_data = info.sigma_data.to(device)
     training_time = 0
 
     # Generate from model
-    if args.generate:
+    if args.model:
         try:
-            model = torch.load(os.path.join(args.directory, f'models/model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.nb_epochs}.pt', map_location=device, weights_only=False))["model"]
+            model = torch.load(args.model, map_location=device, weights_only=False)["model"]
             model.eval()
             sigmas = build_sigma_schedule(steps=50, rho=7).to(device)
             x = torch.randn(1, info.image_channels, info.image_size, info.image_size, device=device) * sigmas[0]
@@ -137,18 +151,35 @@ if __name__ == "__main__":
                 img = img.permute(1, 2, 0)
             img = Image.fromarray(img.cpu().numpy())
             img.show()
-        except:
-            print("Train the model before using it !")
+            exit(0)
+        except FileNotFoundError:
+            print("No model found, train the model before generating images !")
             exit(1)
 
     # Initialize model
-    model = Model(
-        image_channels=info.image_channels,
-        nb_channels=args.nb_channels,
-        nb_blocks=args.nb_blocks,
-        cond_channels=args.cond_channels,
-    ).to(device=device, memory_format=torch.channels_last)
+    if args.model_type == "CNN":
+        model = CNNModel(
+            image_channels=info.image_channels,
+            nb_channels=args.nb_channels,
+            nb_blocks=args.nb_blocks,
+            cond_channels=args.noise_channels,
+            kernel_size=args.kernel_size,
+        ).to(device=device, memory_format=torch.channels_last)
+    elif args.model_type == "UNet":
+        model = UNetModel(
+            image_channels=info.image_channels,
+            image_size=info.image_size,
+            nb_channels=args.nb_channels,
+            bottleneck=4,
+            cond_channels=args.cond_channels,
+            noise_channels=args.noise_channels,
+            kernel_size=args.kernel_size,
+        ).to(device=device, memory_format=torch.channels_last)
+    else:
+        raise ValueError(f"Unknown model type: {args.model_type}")
     criterion = nn.MSELoss()
+    if args.use_grad_norm_clip:
+        print("Using gradient norm clipping")
     optimizer = optim.Adam(model.parameters(), lr=1e-3, fused=True)
     
     # Send model to device
@@ -159,7 +190,7 @@ if __name__ == "__main__":
     # Initialize FID
     fid = FrechetInceptionDistance(input_img_size=(info.image_channels, info.image_size, info.image_size), reset_real_features=False, normalize=True).to(device)
     fid.persistent(True)  # Keep the real features in memory to avoid recomputing them every time
-    list_fid_scores = torch.zeros(math.ceil(args.nb_epochs / args.fid_frequency) + 1, device=device)
+    list_fid_scores = []
 
     # Load existing checkpoint if exists
     try:
@@ -169,15 +200,7 @@ if __name__ == "__main__":
         nb_epochs_finished = checkpoint["epoch_finished"]
         list_losses = checkpoint["losses"]
         list_fid_scores = checkpoint["fid_scores"]
-        if len(list_fid_scores) != math.ceil(args.nb_epochs / args.fid_frequency) + 1:
-            tmp = torch.zeros(math.ceil(args.nb_epochs / args.fid_frequency) + 1, device=device)
-            tmp[:len(list_fid_scores)] = list_fid_scores
-            list_fid_scores = tmp
-        if len(list_losses) != args.nb_epochs:
-            tmp = torch.zeros(args.nb_epochs, device=device)
-            tmp[:len(list_losses)] = list_losses
-            list_losses = tmp
-
+        fid_frequency = checkpoint["fid_frequency"]
         training_time = checkpoint["training_time"]
         print(f"Model loaded from checkpoint, with {nb_epochs_finished} epochs finished")
         assert nb_epochs_finished <= args.nb_epochs, "Checkpoint has more epochs than the requested number of epochs"
@@ -200,14 +223,15 @@ if __name__ == "__main__":
     finally:
         fid.load_state_dict(fid_real)
 
+
+
     # Train model
     for epoch in tqdm(range(nb_epochs_finished, args.nb_epochs), desc="Epochs"):
         epoch_start = time.perf_counter()
         model.train()
-        epoch_loss = torch.zeros((), device=device)
-        epoch_fid = torch.zeros((), device=device)
+        epoch_loss = 0
         image_count = 0
-        batches = tqdm(dl.train, desc=f"Epoch {epoch + 1}/{args.nb_epochs}", leave=False)
+        batches = tqdm(dl.train, desc=f"Epoch {epoch}/{args.nb_epochs}", leave=False)
         for y, _ in batches:
             y = y.to(
                 device,
@@ -234,13 +258,15 @@ if __name__ == "__main__":
                 x_pred = model(x * cin, cnoise)
                 loss = criterion(x_pred, target)
             loss.backward()
+            if args.use_grad_norm_clip:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
 
             # Keep accumulation on the GPU; transfer one scalar per epoch.
-            epoch_loss += loss.detach() * y.shape[0]
+            epoch_loss += loss.detach().item() * y.shape[0]
             image_count += y.shape[0]
 
-        list_losses[epoch] = epoch_loss / image_count
+        list_losses.append(epoch_loss / image_count)
         training_time += time.perf_counter() - epoch_start
 
 
@@ -248,9 +274,9 @@ if __name__ == "__main__":
         if epoch % args.fid_frequency == 0 or epoch == args.nb_epochs - 1:
             model.eval()
             fid.reset()
-            for i in tqdm(range(0, args.fid_nb_images, args.batch_size), desc="Computing FID"):
+            sigmas = build_sigma_schedule(steps=50, rho=7).to(device)
+            for i in tqdm(range(0, args.fid_nb_images, args.fid_batch_size), desc="Computing FID"):
                 with torch.no_grad():
-                    sigmas = build_sigma_schedule(steps=50, rho=7).to(device)
                     x = torch.randn(args.batch_size, info.image_channels, info.image_size, info.image_size, device=device) * sigmas[0]
                     x = diffusion_step(model, x, sigmas, sigma_data)
                     fake = float_to_float(x)
@@ -258,12 +284,12 @@ if __name__ == "__main__":
                         fake = fake.repeat(1, 3, 1, 1)
                     fid.update(fake, real=False)
             fid_score = fid.compute()
-            list_fid_scores[math.ceil(epoch / args.fid_frequency)] = fid_score
+            list_fid_scores.append(fid_score.item())
             tqdm.write(f"Epoch {epoch}: FID = {fid_score.item():.5f}")
 
 
         # Save checkpoint
-        tqdm.write(f"Epoch {epoch + 1}: mean loss = {list_losses[epoch].item():.5f}")
+        tqdm.write(f"Epoch {epoch}: mean loss = {list_losses[epoch]:.5f}")
         checkpoint = {
             "model": model.state_dict(),
             "optimizer": optimizer.state_dict(),
@@ -271,9 +297,29 @@ if __name__ == "__main__":
             "losses": list_losses,
             "fid_scores": list_fid_scores,
             "training_time": training_time,
+            "fid_frequency": args.fid_frequency,
         }
         os.makedirs(os.path.dirname(checkpoint_name), exist_ok=True)
         torch.save(checkpoint, checkpoint_name)
+
+        # Early stopping based on FID score
+        try:
+            if fid_score.item() < args.target_fid:
+                print(f"Target FID of {args.target_fid} reached at epoch {epoch + 1}, stopping training.")
+                break
+        except NameError:
+            # FID score not computed yet, continue training
+            pass
+
+        # Early stopping based on loss
+        if list_losses[-1] < best_loss:
+            best_loss = list_losses[-1]
+            patience_counter = 0
+        else:
+            patience_counter += 1
+            if patience_counter >= args.patience:
+                print(f"Early stopping at epoch {epoch + 1}")
+                break
 
 
 
@@ -282,17 +328,22 @@ if __name__ == "__main__":
         "epoch_finished": nb_epochs_finished,
         "losses": list_losses,
         "fid_scores": list_fid_scores,
+        "fid_frequency": args.fid_frequency,
         "training_time": training_time,
         "sigma_data": sigma_data,
         "dataset_name": args.dataset_name,
         "cond_channels": args.cond_channels,
+        "noise_channels": args.noise_channels,
         "nb_channels": args.nb_channels,
         "nb_epochs": args.nb_epochs,
         "nb_blocks": args.nb_blocks,
         "img_channels": info.image_channels,
         "img_size": info.image_size,
+        "kernel_size": args.kernel_size,
+        "grad_norm_clip": args.use_grad_norm_clip,
+        "model_type": args.model_type,
     }
-    os.makedirs(os.path.dirname(output_name), exist_ok=True)
+    os.makedirs(os.path.dirname(output_name + f"_{nb_epochs_finished}.pt"), exist_ok=True)
     torch.save(output, output_name)
 
 
