@@ -94,16 +94,17 @@ if __name__ == "__main__":
     parser.add_argument("--dataset_name", type = str, default = "FashionMNIST", choices=["FashionMNIST", "CelebA"], help = "Dataset")
     parser.add_argument("--nb_workers", "-w", type = int, default = 8, help = "Number of workers used by the CPU")
     parser.add_argument("--model", "-m", type = str, help = "Generate an image from the given trained model")
-    parser.add_argument("--fid_frequency", "-f", type = int, default = 25, help = "FID frequency")
-    parser.add_argument("--fid_nb_images", "-i", type = int, default = 5000, help = "Number of images used for computing FID")
+    parser.add_argument("--fid_frequency", "-f", type = int, default = 10, help = "FID frequency")
+    parser.add_argument("--fid_nb_images", "-i", type = int, default = 10000, help = "Number of images used for computing FID")
     parser.add_argument("--kernel_size", "-k", type = int, default = 5, help = "Kernel size for the convolutional layers")
     parser.add_argument("--directory", "-d", type = str, default="models", help="Directory where to save the model")
     parser.add_argument("--patience", type = int, default=10, help="Patience for early stopping based on loss")
     parser.add_argument("--target_fid", type = float, default=10.0, help="Target FID score for early stopping")
     parser.add_argument("--use_grad_norm_clip", default=False, action="store_true", help="Use gradient norm clipping to avoid exploding gradients")
     parser.add_argument("--model_type", type=str, default="UNet", choices=["CNN", "UNet"], help="Type of model to use: CNN or UNet")
-    parser.add_argument("--fid_batch_size", type=int, default=64, help="Batch size for FID computation")
-    parser.add_argument("--cond_channels", type=int, default=64, help="Number of channels for conditional embedding")
+    parser.add_argument("--fid_batch_size", type=int, default=256, help="Batch size for FID computation")
+    parser.add_argument("--cond_channels", type=int, default=0, help="Number of channels for conditional embedding")
+    parser.add_argument("--condition", type=int, default=0, help="Condition for conditional embedding (class label)")
 
 
     args = parser.parse_args()
@@ -120,15 +121,15 @@ if __name__ == "__main__":
         num_workers=args.nb_workers,
         pin_memory=True,
     )
-    print(f"Image size: {info.image_size}, channels: {info.image_channels}, sigma_data: {info.sigma_data}")
+    print(f"Image size: {info.image_size}, channels: {info.image_channels}, sigma_data: {info.sigma_data}, number of classes: {info.num_classes}")
 
     # Initialize variables
     nb_epochs_finished = 0
     best_loss = float('inf')
     patience_counter = 0
 
-    checkpoint_name = os.path.join(args.directory, f'checkpoint/model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.kernel_size}_{"grad_norm_clip" if args.use_grad_norm_clip else "no_grad_norm_clip"}_checkpoint.pt')
-    output_name = os.path.join(args.directory, f'model/model_{args.dataset_name}_{args.nb_blocks}_{args.cond_channels}_{args.nb_channels}_{args.kernel_size}_{"grad_norm_clip" if args.use_grad_norm_clip else "no_grad_norm_clip"}.pt')
+    checkpoint_name = os.path.join(args.directory, f'checkpoint/model_{args.dataset_name}_{args.nb_blocks}_{args.noise_channels}_{args.cond_channels}_{args.nb_channels}_{args.kernel_size}_{"grad_norm_clip" if args.use_grad_norm_clip else "no_grad_norm_clip"}_checkpoint.pt')
+    output_name = os.path.join(args.directory, f'model/model_{args.dataset_name}_{args.nb_blocks}_{args.noise_channels}_{args.cond_channels}_{args.nb_channels}_{args.kernel_size}_{"grad_norm_clip" if args.use_grad_norm_clip else "no_grad_norm_clip"}.pt')
     fid_real_name = os.path.join(args.directory, f'fid_real/fid_real_{args.dataset_name}_{args.fid_nb_images}.pt')
     list_losses = []
     sigma_data = info.sigma_data.to(device)
@@ -137,11 +138,17 @@ if __name__ == "__main__":
     # Generate from model
     if args.model:
         try:
-            model = torch.load(args.model, map_location=device, weights_only=False)["model"]
+            model_dict = torch.load(args.model, map_location=device, weights_only=False)
+            model = model_dict["model"]
+            if "cond_channels" in model_dict and "noise_channels" in model_dict and model_dict["cond_channels"] > 0:
+                y = torch.randint(info.num_classes, (1,), device=device, dtype=torch.float32)
+                print(f"Generating image with conditional embedding: {y.item()}")
+            else:
+                y = None
             model.eval()
             sigmas = build_sigma_schedule(steps=50, rho=7).to(device)
             x = torch.randn(1, info.image_channels, info.image_size, info.image_size, device=device) * sigmas[0]
-            fake = diffusion_step(model, x, sigmas, sigma_data)
+            fake = diffusion_step(model, x, sigmas, sigma_data, y)
             img = float_to_float(fake)
             print(img.shape)
             img = img.mul(255).byte().squeeze(0)
@@ -232,12 +239,17 @@ if __name__ == "__main__":
         epoch_loss = 0
         image_count = 0
         batches = tqdm(dl.train, desc=f"Epoch {epoch}/{args.nb_epochs}", leave=False)
-        for y, _ in batches:
+        for y, z in batches:
             y = y.to(
                 device,
                 non_blocking=True,
                 memory_format=torch.channels_last,
             )
+            z = z.to(
+                device,
+                non_blocking=True,
+                dtype=torch.bfloat16,
+            ) if args.cond_channels > 0 else None
 
             # One random noise level per image; the 50-step schedule is for generation.
             sigma = sample_sigma(y.shape[0], device=device)
@@ -255,7 +267,7 @@ if __name__ == "__main__":
             model.zero_grad()
             target = (y - cskip * x) / cout
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                x_pred = model(x * cin, cnoise)
+                x_pred = model(x * cin, cnoise, z)
                 loss = criterion(x_pred, target)
             loss.backward()
             if args.use_grad_norm_clip:
@@ -277,8 +289,9 @@ if __name__ == "__main__":
             sigmas = build_sigma_schedule(steps=50, rho=7).to(device)
             for i in tqdm(range(0, args.fid_nb_images, args.fid_batch_size), desc="Computing FID"):
                 with torch.no_grad():
-                    x = torch.randn(args.batch_size, info.image_channels, info.image_size, info.image_size, device=device) * sigmas[0]
-                    x = diffusion_step(model, x, sigmas, sigma_data)
+                    x = torch.randn(args.fid_batch_size, info.image_channels, info.image_size, info.image_size, device=device) * sigmas[0]
+                    y = torch.randint(info.num_classes, (args.fid_batch_size, ), device=device, dtype=torch.float32) if args.cond_channels > 0 else None
+                    x = diffusion_step(model, x, sigmas, sigma_data, y)
                     fake = float_to_float(x)
                     if fake.shape[1] == 1:
                         fake = fake.repeat(1, 3, 1, 1)

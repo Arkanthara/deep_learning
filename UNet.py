@@ -70,12 +70,10 @@ class NoiseEmbedder(nn.Module):
     
     def forward(self, input: torch.Tensor, c_noise: torch.Tensor) -> torch.Tensor:
         cond = self.noise_emb(c_noise)
-        if cond.shape[1] != 0:
-            gamma = self.gamma(cond)
-            beta = self.beta(cond)
-        else:
-            gamma = torch.ones(input.shape[0], input.shape[1], device=input.device)
-            beta = torch.zeros(input.shape[0], input.shape[1], device=input.device)
+        if cond.shape[1] == 0:
+            return input     
+        gamma = self.gamma(cond)
+        beta = self.beta(cond)
         input = self.bn(input) * gamma.view(-1, input.shape[1], 1, 1) + beta.view(-1, input.shape[1], 1, 1)
         return input
 
@@ -91,13 +89,10 @@ class ConditionalEmbedder(nn.Module):
     def forward(self, input: torch.Tensor, c_cond: torch.Tensor | None = None) -> torch.Tensor:
         if c_cond is None:
             return input
-        c_cond = self.cond(c_cond)
-        if c_cond.shape[1] != 0:
-            gamma = self.gamma(c_cond)
-            beta = self.beta(c_cond)
-        else:
-            gamma = torch.ones(input.shape[0], input.shape[1], device=input.device)
-            beta = torch.zeros(input.shape[0], input.shape[1], device=input.device)
+        
+        c_cond = self.cond(c_cond.view(-1, 1))
+        gamma = self.gamma(c_cond)
+        beta = self.beta(c_cond)
         input = self.bn(input) * gamma.view(-1, input.shape[1], 1, 1) + beta.view(-1, input.shape[1], 1, 1)
         return input
 
