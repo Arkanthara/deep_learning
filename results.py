@@ -150,9 +150,9 @@ def plot_training_time_histogram(configs_CNN, configs_UNet, ax, save_dir: str = 
     return ax
 
 def plot_model_table(configs, ax, save_dir: str = None, modulo: bool = False):
-    cols = ["Model Name", "Architecture", "Noise Ch", "Kernel size", "Epochs", "Training time", "Final FID", "use_grad_norm_clip"]
+    cols = ["Model Name", "Architecture", "Noise Ch", "Cond Ch", "Kernel size", "Epochs", "Training time", "Final FID", "use_grad_norm_clip"]
     rows = [
-        [f"Model {int(i % (len(configs) / 2) + 1) if modulo else i + 1}", c["model_type"], c["noise_channels"], c["kernel_size"], len(c["losses"]), f"{c['training_time']:.2f}", f"{c['fid_scores'][-1]:.2f}", c['grad_norm_clip']]
+        [f"Model {int(i % (len(configs) / 2) + 1) if modulo else i + 1}", c["model_type"], c["noise_channels"], c["cond_channels"], c["kernel_size"], len(c["losses"]), f"{c['training_time']:.2f}", f"{c['fid_scores'][-1]:.2f}", c['grad_norm_clip']]
         for i, c in enumerate(configs)
     ]
     ax.axis("off")
@@ -176,7 +176,7 @@ def plot_model_dict_debug(config):
         else:
             print(f"{key}: {value}")
 
-def plot_diffusion(config, ax, steps: int, idx: int = 1, rho=7, sigma_min=2e-3, sigma_max=80):
+def plot_diffusion(config, ax, steps: int, idx: int = 1, y=None, rho=7, sigma_min=2e-3, sigma_max=80):
     # Plot output of diffusion models from list of configs to compare them
     gpu = torch.cuda.is_available()
     device = torch.device('cuda:0' if gpu else 'cpu')
@@ -184,7 +184,7 @@ def plot_diffusion(config, ax, steps: int, idx: int = 1, rho=7, sigma_min=2e-3, 
     # plot_model_dict_debug(config)
     sigmas = build_sigma_schedule(steps, rho, sigma_min, sigma_max).to(device)
     x = torch.randn(1, config["img_channels"], config["img_size"], config["img_size"], device=device) * sigmas[0]
-    diffusion = diffusion_step(config["model"].eval(), x, sigmas, config["sigma_data"])
+    diffusion = diffusion_step(config["model"].eval(), x, sigmas, config["sigma_data"], y=y)
 
     img = diffusion.detach().clamp(-1, 1).add(1).div(2).mul(255).byte().squeeze(0)
     if img.shape[0] == 1:
@@ -192,7 +192,10 @@ def plot_diffusion(config, ax, steps: int, idx: int = 1, rho=7, sigma_min=2e-3, 
     else:
         img = img.permute(1, 2, 0)
     ax.imshow(img.cpu().numpy(), cmap="gray" if img.ndim == 2 else None)
-    ax.set_title(f"Model {idx}")
+    if y is not None:
+        ax.set_title(f"Class {int(y.item())}")
+    else:
+        ax.set_title(f"Model {idx}")
     ax.axis("off")
 
 
@@ -201,17 +204,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
 
     parser.add_argument("--file", "-f", type = str, help="Model to plot informations")
-    parser.add_argument("--is_checkpoint", "-c", default = False, action="store_true", help="If the model is a checkpoint or not")
     parser.add_argument("--directory", "-d", type = str, help="Location where models are saved")
     parser.add_argument("--compare", "-cmp", default = False, action="store_true", help="Compare CNN and UNet models in the directory")
+    parser.add_argument("--conditional", "-cond", default = False, action="store_true", help="If the model is conditional or not")
     parser.add_argument("--save_dir", "-s", type = str, help="Save the plots in this directory")
 
     args = parser.parse_args()
 
-    if args.is_checkpoint:
-        nb_subplots = 2
-    else:
-        nb_subplots = 3
+    gpu = torch.cuda.is_available()
+    device = torch.device('cuda:0' if gpu else 'cpu')
 
     if args.file is None and args.directory is None:
         print("You must give either a file path or a directory path !")
@@ -222,13 +223,12 @@ if __name__ == "__main__":
 
         plt.figure()
         plt.suptitle(f"Diffusion model")
-        ax1 = plt.subplot(1, nb_subplots, 1)
+        ax1 = plt.subplot(1, 3, 1)
         plot_loss(config, ax=ax1)
-        ax2 = plt.subplot(1, nb_subplots, 2)
+        ax2 = plt.subplot(1, 3, 2)
         plot_fid(config, ax=ax2)
-        if not args.is_checkpoint:
-            ax3 = plt.subplot(1, nb_subplots, 3)
-            plot_config_table(ax3, config, ax1)
+        ax3 = plt.subplot(1, 3, 3)
+        plot_model_table(config, ax3)
         if args.save_dir:
             os.makedirs(args.save_dir, exist_ok=True)
             plt.savefig(os.path.join(args.save_dir, "model_results.png"))
@@ -317,28 +317,79 @@ if __name__ == "__main__":
                 os.makedirs(args.save_dir, exist_ok=True)
                 fig.savefig(os.path.join(args.save_dir, "diffusion_comparison.png"), bbox_inches="tight")
             plt.show()
-            exit(0)
 
-        plt.figure(figsize=(30, 10))
-        plt.suptitle("Diffusion model")
-        ax1 = plt.subplot(1, nb_subplots, 1)
-        ax1.set_yscale("log")
-        ax2 = plt.subplot(1, nb_subplots, 2)
-        ax2.set_yscale("log")
-            
-        for i in range(len(model_names)):
-            plot_loss(configs[i], ax=ax1, idx=i+1)
-            plot_fid(configs[i], ax=ax2, idx=i+1)
-        if not args.is_checkpoint:
-            ax3 = plt.subplot(1, nb_subplots, 3)
-            plot_config_table(ax3, configs, ax1)
-        if args.save_dir:
-            os.makedirs(args.save_dir, exist_ok=True)
-            plt.savefig(os.path.join(args.save_dir, "models_results.png"))
-        plt.tight_layout()
-        plt.show()
+        else:
 
-        plot_diffusion(configs, steps=50, save_dir=args.save_dir)
+            plt.figure(figsize=(30, 10))
+            plt.suptitle("Diffusion model")
+            ax1 = plt.subplot(1, 3, 1)
+            ax1.set_yscale("log")
+            ax2 = plt.subplot(1, 3, 2)
+            ax2.set_yscale("log")
+                
+            for i in range(len(model_names)):
+                plot_loss(configs[i], ax=ax1, idx=i+1)
+                plot_fid(configs[i], ax=ax2, idx=i+1)
+            plot_model_table(configs, plt.subplot(1, 3, 3))
+            if args.save_dir:
+                os.makedirs(args.save_dir, exist_ok=True)
+                plt.savefig(os.path.join(args.save_dir, "models_results.png"))
+            plt.tight_layout()
+            plt.show()
+
+            # Plot diffusion results
+            if len(configs) > 1:
+                assert len(configs) % 2 == 0, "Number of models must be even"
+                model_columns = len(configs) // 2
+                table_columns = 4
+                fig = plt.figure(figsize=(5 * (model_columns + table_columns), 12))
+                grid = fig.add_gridspec(2, model_columns + table_columns)
+
+                for i, config in enumerate(configs):
+                    if i < len(configs) // 2:
+                        plot_diffusion(config, ax=fig.add_subplot(grid[0, i]), steps=50, idx=i+1)
+                    else:
+                        plot_diffusion(config, ax=fig.add_subplot(grid[1, i % model_columns]), steps=50, idx=i+1)
+
+                ax1 = fig.add_subplot(grid[0, model_columns:])
+                plot_model_table(configs[:len(configs) // 2], ax1)
+                ax1.set_title("List of models")
+
+                ax2 = fig.add_subplot(grid[1, model_columns:])
+                plot_model_table(configs[len(configs) // 2:], ax2)
+                ax2.set_title("List of models")
+
+                fig.subplots_adjust(hspace=0.15, wspace=0.15)
+                if args.save_dir:
+                    os.makedirs(args.save_dir, exist_ok=True)
+                    fig.savefig(os.path.join(args.save_dir, "diffusion_comparison.png"), bbox_inches="tight")
+                plt.show()
+            else:
+                if args.conditional:
+                    plt.figure(figsize=(20, 6))
+                    plt.suptitle("Conditional diffusion model")
+                    for i in range(10):
+                        plot_diffusion(configs[0], ax=plt.subplot(1, 10, i + 1), steps=50, idx=i+1, y=torch.tensor([i], device=device, dtype=torch.float32))
+                    plt.show()
+
+                    
+                else:
+                    model_columns = 1
+                    table_columns = 4
+                    fig = plt.figure(figsize=(5 * (model_columns + table_columns), 6))
+                    grid = fig.add_gridspec(1, model_columns + table_columns)
+                    plot_diffusion(configs[0], ax=fig.add_subplot(grid[0, 0]), steps=50, idx=1)
+                    ax1 = fig.add_subplot(grid[0, 1:])
+                    plot_model_table(configs, ax1)
+                    ax1.set_title("Model configuration")
+
+                    fig.subplots_adjust(hspace=0.15, wspace=0.15)
+                    if args.save_dir:
+                        os.makedirs(args.save_dir, exist_ok=True)
+                        fig.savefig(os.path.join(args.save_dir, "diffusion_comparison.png"), bbox_inches="tight")
+                    plt.show()
+
+        
 
         #for i, config in enumerate(configs):
         #    plot_model_diffusion(config, save_dir=args.save_dir, steps=10, sigma_max=10)
