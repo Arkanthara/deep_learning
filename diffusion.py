@@ -11,7 +11,6 @@ from torchmetrics.image.fid import FrechetInceptionDistance
 import os
 from tqdm.auto import tqdm
 import time
-import math
 
 from data import load_dataset_and_make_dataloaders
 
@@ -86,25 +85,25 @@ if __name__ == "__main__":
     # Arguments from CLI
     parser = argparse.ArgumentParser(description="Diffusion model")
 
-    parser.add_argument("--batch_size", "-b", type = int, default = 256, help = "Batch size")
-    parser.add_argument("--nb_blocks", "-n", type = int, default = 15, help = "Number of blocks of the model")
-    parser.add_argument("--noise_channels", type = int, default = 64, help = "Number of channels for adding noise information into the model")
-    parser.add_argument("--nb_channels", "-c", type = int, default = 64, help = "Number of channels of the model")
-    parser.add_argument("--nb_epochs", "-e", type = int, default = 1000, help = "Number of epochs")
-    parser.add_argument("--dataset_name", type = str, default = "FashionMNIST", choices=["FashionMNIST", "CelebA"], help = "Dataset")
-    parser.add_argument("--nb_workers", "-w", type = int, default = 8, help = "Number of workers used by the CPU")
-    parser.add_argument("--model", "-m", type = str, help = "Generate an image from the given trained model")
-    parser.add_argument("--fid_frequency", "-f", type = int, default = 25, help = "FID frequency")
-    parser.add_argument("--fid_nb_images", "-i", type = int, default = 5000, help = "Number of images used for computing FID")
-    parser.add_argument("--kernel_size", "-k", type = int, default = 5, help = "Kernel size for the convolutional layers")
-    parser.add_argument("--directory", "-d", type = str, default="models", help="Directory where to save the model")
-    parser.add_argument("--patience", type = int, default=10, help="Patience for early stopping based on loss")
-    parser.add_argument("--target_fid", type = float, default=10.0, help="Target FID score for early stopping")
-    parser.add_argument("--use_grad_norm_clip", default=False, action="store_true", help="Use gradient norm clipping to avoid exploding gradients")
-    parser.add_argument("--model_type", type=str, default="UNet", choices=["CNN", "UNet"], help="Type of model to use: CNN or UNet")
-    parser.add_argument("--fid_batch_size", type=int, default=256, help="Batch size for FID computation")
-    parser.add_argument("--cond_channels", type=int, default=0, help="Number of channels for conditional embedding")
-    parser.add_argument("--condition", type=int, default=0, help="Condition for conditional embedding (class label)")
+    parser.add_argument("--batch_size", "-b", type = int, default = 256, help = "Batch size. Default: 256")
+    parser.add_argument("--nb_blocks", "-n", type = int, default = 15, help = "Number of blocks of the model (only for CNN model). Default: 15")
+    parser.add_argument("--noise_channels", type = int, default = 64, help = "Number of channels for adding noise information into the model. Default: 64")
+    parser.add_argument("--nb_channels", "-c", type = int, default = 64, help = "Number of channels of the model. Default: 64")
+    parser.add_argument("--nb_epochs", "-e", type = int, default = 1000, help = "Number of epochs. Default: 1000")
+    parser.add_argument("--dataset_name", type = str, default = "FashionMNIST", choices=["FashionMNIST", "CelebA"], help = "Dataset name. Default: FashionMNIST")
+    parser.add_argument("--nb_workers", "-w", type = int, default = 8, help = "Number of workers used by the CPU. Default: 8")
+    parser.add_argument("--model", "-m", type = str, help = "Generate an image from the given trained model. Default: None")
+    parser.add_argument("--fid_frequency", "-f", type = int, default = 25, help = "FID frequency. Default: 25")
+    parser.add_argument("--fid_nb_images", "-i", type = int, default = 10000, help = "Number of images to use for FID computation. Default: 10000")
+    parser.add_argument("--kernel_size", "-k", type = int, default = 5, help = "Kernel size for the convolutional layers. Default: 5")
+    parser.add_argument("--directory", "-d", type = str, default="models", help="Directory where to save the model and checkpoints. Default: models")
+    parser.add_argument("--patience", type = int, default=10, help="Patience for early stopping based on loss (number of epochs without improvement). Default: 10")
+    parser.add_argument("--target_fid", type = float, default=10.0, help="Target FID score for early stopping (below this value, training will stop). Default: 10.0")
+    parser.add_argument("--use_grad_norm_clip", default=False, action="store_true", help="Use gradient norm clipping to avoid exploding gradients (Really useful for CNN models). Default: False")
+    parser.add_argument("--model_type", type=str, default="UNet", choices=["CNN", "UNet"], help="Type of model to use: CNN or UNet. Default: UNet")
+    parser.add_argument("--fid_batch_size", type=int, default=256, help="Batch size for FID computation. Default: 256")
+    parser.add_argument("--cond_channels", type=int, default=0, help="Number of channels for conditional embedding. If 0, the model is unconditional. Default: 0")
+    parser.add_argument("--cond_value", type=int, default=0, help="Condition value for generating images using conditional generation. Default: 0")
 
 
     args = parser.parse_args()
@@ -141,8 +140,8 @@ if __name__ == "__main__":
             model_dict = torch.load(args.model, map_location=device, weights_only=False)
             model = model_dict["model"]
             if "cond_channels" in model_dict and "noise_channels" in model_dict and model_dict["cond_channels"] > 0:
-                y = torch.randint(info.num_classes, (1,), device=device, dtype=torch.float32)
-                print(f"Generating image with conditional embedding: {y.item()}")
+                y = torch.tensor([args.cond_value], device=device, dtype=torch.float32)
+                print(f"Generating image with class label: {args.cond_value}")
             else:
                 y = None
             model.eval()
@@ -270,19 +269,22 @@ if __name__ == "__main__":
                 x_pred = model(x * cin, cnoise, z)
                 loss = criterion(x_pred, target)
             loss.backward()
+
+            # Clip gradients norm if enabled. Avoids exploding gradients, especially for CNN models.
             if args.use_grad_norm_clip:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
 
-            # Keep accumulation on the GPU; transfer one scalar per epoch.
+            # Accumulate loss and image count for averaging
             epoch_loss += loss.detach().item() * y.shape[0]
             image_count += y.shape[0]
 
+        # Update the list of losses and training time
         list_losses.append(epoch_loss / image_count)
         training_time += time.perf_counter() - epoch_start
 
 
-        # Compute FID
+        # Compute FID. Compute FID every fid_frequency epochs or at the last epoch if reached
         if epoch % args.fid_frequency == 0 or epoch == args.nb_epochs - 1:
             model.eval()
             fid.reset()
@@ -335,7 +337,7 @@ if __name__ == "__main__":
                 break
 
 
-
+    # Save final model
     output = {
         "model": model,
         "epoch_finished": nb_epochs_finished,

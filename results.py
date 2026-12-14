@@ -1,12 +1,8 @@
-from torchvision.datasets import FashionMNIST
 import matplotlib.pyplot as plt
-from matplotlib.patches import Patch
 import torch
-from pathlib import Path
-import math
 import argparse
 import os
-from diffusion import diffusion_step, diffusion_step_single, build_sigma_schedule
+from diffusion import diffusion_step, build_sigma_schedule
 
 
 def load_config(model_name: str):
@@ -15,25 +11,6 @@ def load_config(model_name: str):
     except FileNotFoundError:
         print("No model of name '" + model_name + "' found")
         exit(1)
-
-def plot_config_table(table_ax, configs, plot_ax=None):
-    if isinstance(configs, dict):
-        configs = [configs]
-    table_ax.axis("off")
-    cols = ["Color", "Model Name", "Architecture", "Dataset", "Blocks", "Ch", "Noise Ch", "Cond Ch", "Kernel size", "Epochs", "Training time", "use_grad_norm_clip"]
-    rows = [
-        ["", f"Model {i}", c["model_type"], c["dataset_name"], c["nb_blocks"], c["nb_channels"], c["noise_channels"], c["cond_channels"], c["kernel_size"], len(c["losses"]), f"{c['training_time']:.2f}", c['grad_norm_clip']]
-        for i, c in enumerate(configs, start=1)
-    ]
-    table = table_ax.table(cellText=rows, colLabels=cols, loc="center", cellLoc="center")
-    table.auto_set_font_size(False)
-    table.set_fontsize(10)
-    table.auto_set_column_width(list(range(len(cols))))
-    if plot_ax is not None:
-        for i, line in enumerate(plot_ax.get_lines(), start=1):
-            table[(i, 0)].set_facecolor(line.get_color())
-
-    return table
 
 def plot_loss(config: dict, ax, idx: int = 1):
 
@@ -65,75 +42,11 @@ def plot_fid(config: dict, ax, idx: int = 1):
 
     return ax
 
-# def plot_diffusion(configs, steps: int, save_dir: str = None, rho=7, sigma_min=2e-3, sigma_max=80):
-#     # Plot output of diffusion models from list of configs to compare them
-#     gpu = torch.cuda.is_available()
-#     device = torch.device('cuda:0' if gpu else 'cpu')
-# 
-#     if isinstance(configs, dict):
-#         configs = [configs]
-# 
-#     plt.figure(figsize=(30, 10))
-#     for i, config in enumerate(configs):
-#         sigmas = build_sigma_schedule(steps, rho, sigma_min, sigma_max).to(device)
-#         x = torch.randn(1, config["img_channels"], config["img_size"], config["img_size"], device=device) * sigmas[0]
-#         diffusion = diffusion_step(config["model"].eval(), x, sigmas, config["sigma_data"])
-# 
-#         plt.subplot(1, len(configs), i + 1)
-#         img = diffusion.detach().clamp(-1, 1).add(1).div(2).mul(255).byte().squeeze(0)
-#         if img.shape[0] == 1:
-#             img = img.squeeze(0)
-#         else:
-#             img = img.permute(1, 2, 0)
-#         plt.imshow(img.cpu().numpy(), cmap="gray" if img.ndim == 2 else None)
-#         plt.title(f"Model {i + 1}\nDataset: {config['dataset_name']}\nBlocks: {config['nb_blocks']}, Cond: {config['cond_channels']}, Ch: {config['nb_channels']}, Kernel size: {config['kernel_size']}\nEpochs: {len(config['losses'])}, Training time: {config['training_time']:.2f}s\nuse_grad_norm_clip: {config['grad_norm_clip'] if 'grad_norm_clip' in config else 'N/A'}\nFID: {f"{config['fid_scores'][-1]:.2f}" if len(config['fid_scores']) > 0 else 'N/A'}")
-#         plt.axis("off")
-#     plt.suptitle(f"Comparison of output of diffusion models")
-#     plt.tight_layout()
-#     if save_dir:
-#         os.makedirs(save_dir, exist_ok=True)
-#         plt.savefig(os.path.join(save_dir, f"diffusion_comparison.png"))
-#     plt.show()
-
-def plot_model_diffusion(config: dict, steps: int, save_dir: str = None, rho=7, sigma_min=2e-3, sigma_max=80):
-    # Plot output of diffusion step one by one for a given model configuration
-    gpu = torch.cuda.is_available()
-    device = torch.device('cuda:0' if gpu else 'cpu')
-    sigmas = build_sigma_schedule(steps, rho, sigma_min, sigma_max).to(device)
-    x = torch.randn(1, config["img_channels"], config["img_size"], config["img_size"], device=device) * sigmas[0]
-    idx = 1
-
-    plt.figure(figsize=(30, 10))
-    for i, sigma in enumerate(sigmas):
-        with torch.no_grad():
-            x_pred, cout, cskip = diffusion_step_single(config["model"].eval() , x, sigma, config["sigma_data"])
-            x_denoised = cskip * x + cout * x_pred
-        d = (x - x_denoised) / sigma
-        x = x + d * (sigmas[i + 1] - sigma) if i < len(sigmas) - 1 else x - d * sigma
-        plt.subplot(1, len(sigmas), idx)
-        img = x.detach().clamp(-1, 1).add(1).div(2).mul(255).byte().squeeze(0)
-        if img.shape[0] == 1:
-            img = img.squeeze(0)
-        else:
-            img = img.permute(1, 2, 0)
-        plt.imshow(img.cpu().numpy(), cmap="gray" if img.ndim == 2 else None)
-        plt.title(f"Step {i + 1}\nSigma: {sigma:.4f}")
-        plt.axis("off")
-        idx += 1
-    plt.suptitle(f"Diffusion steps for model trained on {config['dataset_name']}\nwith {len(config['losses'])} epochs, {config['nb_blocks']} blocks, {config['cond_channels']} cond channels, and {config['nb_channels']} channels")
-    plt.tight_layout()
-    if save_dir:
-        os.makedirs(save_dir, exist_ok=True)
-        plt.savefig(os.path.join(save_dir, f"diffusion_steps_{config['dataset_name']}_{config['nb_blocks']}_{config['cond_channels']}_{config['nb_channels']}.png"))
-    plt.show()
-
-def plot_training_time_histogram(configs_CNN, configs_UNet, ax, save_dir: str = None):
+def plot_training_time_histogram_comparison(configs_CNN, configs_UNet, ax):
     # Plot histogram of training time side by side for CNN and UNet models on same figure
     training_times_CNN = [c["training_time"] for c in configs_CNN]
     training_times_UNet = [c["training_time"] for c in configs_UNet]
 
-    if ax is None:
-        ax = plt.gca()
     bars_CNN = ax.bar(range(len(training_times_CNN)), training_times_CNN, width=0.4, label="CNN", align="center")
     bars_UNet = ax.bar([x + 0.4 for x in range(len(training_times_UNet))], training_times_UNet, width=0.4, label="UNet", align="center")
     ax.bar([0], [0], color="red", label="FID > 100")
@@ -149,7 +62,25 @@ def plot_training_time_histogram(configs_CNN, configs_UNet, ax, save_dir: str = 
     ax.legend()
     return ax
 
-def plot_model_table(configs, ax, save_dir: str = None, modulo: bool = False):
+def plot_training_time_histogram(configs, ax):
+    training_times = [c["training_time"] for c in configs]
+
+    hist = ax.bar(range(len(training_times)), training_times, width=0.4, label="Training time", align="center")
+    ax.bar([0], [0], color="red", label="FID > 100")
+    for bar, c in zip(hist, configs):
+        if c["fid_scores"][-1] > 100:
+            bar.set_edgecolor("red")
+            bar.set_linewidth(4)
+    ax.set_xticks(range(len(training_times)), [f"Model {i + 1}" for i in range(len(training_times))])
+    ax.set_xlabel("Model")
+    ax.set_ylabel("Training time (s)")
+    ax.set_title("Training time of models")
+    ax.legend()
+    return ax
+
+def plot_model_table(configs, ax, modulo: bool = False):
+    if isinstance(configs, dict):
+        configs = [configs]
     cols = ["Model Name", "Architecture", "Noise Ch", "Cond Ch", "Kernel size", "Epochs", "Training time", "Final FID", "use_grad_norm_clip"]
     rows = [
         [f"Model {int(i % (len(configs) / 2) + 1) if modulo else i + 1}", c["model_type"], c["noise_channels"], c["cond_channels"], c["kernel_size"], len(c["losses"]), f"{c['training_time']:.2f}", f"{c['fid_scores'][-1]:.2f}", c['grad_norm_clip']]
@@ -165,23 +96,14 @@ def plot_model_table(configs, ax, save_dir: str = None, modulo: bool = False):
 
     for i, fid in enumerate(fid_values):
         color = plt.cm.RdYlGn_r((fid - 10) / (40 - 10))
-        table[(i + 1, 6)].set_facecolor(color)
+        table[(i + 1, cols.index("Final FID"))].set_facecolor(color)
     return table
-
-def plot_model_dict_debug(config):
-    for key, value in config.items():
-        if isinstance(value, dict):
-            print(f"{key}:")
-            plot_model_dict_debug(value)
-        else:
-            print(f"{key}: {value}")
 
 def plot_diffusion(config, ax, steps: int, idx: int = 1, y=None, rho=7, sigma_min=2e-3, sigma_max=80):
     # Plot output of diffusion models from list of configs to compare them
     gpu = torch.cuda.is_available()
     device = torch.device('cuda:0' if gpu else 'cpu')
 
-    # plot_model_dict_debug(config)
     sigmas = build_sigma_schedule(steps, rho, sigma_min, sigma_max).to(device)
     x = torch.randn(1, config["img_channels"], config["img_size"], config["img_size"], device=device) * sigmas[0]
     diffusion = diffusion_step(config["model"].eval(), x, sigmas, config["sigma_data"], y=y)
@@ -203,11 +125,11 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
 
-    parser.add_argument("--file", "-f", type = str, help="Model to plot informations")
-    parser.add_argument("--directory", "-d", type = str, help="Location where models are saved")
-    parser.add_argument("--compare", "-cmp", default = False, action="store_true", help="Compare CNN and UNet models in the directory")
-    parser.add_argument("--conditional", "-cond", default = False, action="store_true", help="If the model is conditional or not")
-    parser.add_argument("--save_dir", "-s", type = str, help="Save the plots in this directory")
+    parser.add_argument("--file", "-f", type = str, help="File path of the model to plot informations (don't support conditional models)")
+    parser.add_argument("--directory", "-d", type = str, help="Directory where to find the models to plot informations")
+    parser.add_argument("--compare", "-cmp", default = False, action="store_true", help="Compare CNN and UNet models in the directory. Default: False")
+    parser.add_argument("--conditional", "-cond", default = False, action="store_true", help="Plot the results of the conditional model. Default: False")
+    parser.add_argument("--save_dir", "-s", type = str, help="Directory where to save the plots. If not given, the plots will be displayed but not saved.")
 
     args = parser.parse_args()
 
@@ -221,17 +143,17 @@ if __name__ == "__main__":
     if args.file:
         config = load_config(args.file)
 
-        plt.figure()
+        plt.figure(figsize=(30, 6))
         plt.suptitle(f"Diffusion model")
-        ax1 = plt.subplot(1, 3, 1)
-        plot_loss(config, ax=ax1)
-        ax2 = plt.subplot(1, 3, 2)
-        plot_fid(config, ax=ax2)
-        ax3 = plt.subplot(1, 3, 3)
-        plot_model_table(config, ax3)
+        axes = [plt.subplot(1, 4, i + 1) for i in range(4)]
+        plot_loss(config, ax=axes[0])
+        plot_fid(config, ax=axes[1])
+        plot_diffusion(config, ax=axes[2], steps=50)
+        plot_model_table(config, ax=axes[3])
+        plt.tight_layout()
         if args.save_dir:
             os.makedirs(args.save_dir, exist_ok=True)
-            plt.savefig(os.path.join(args.save_dir, "model_results.png"))
+            plt.savefig(os.path.join(args.save_dir, "diffusion_single_model.png"))
         plt.show()
     
     if args.directory:
@@ -249,20 +171,20 @@ if __name__ == "__main__":
             plt.figure(figsize=(30, 10))
             ax1 = plt.subplot(1, 2, 1)
             ax2 = plt.subplot(1, 2, 2)
-            plot_training_time_histogram(configs_CNN, configs_UNet, ax1)
+            plot_training_time_histogram_comparison(configs_CNN, configs_UNet, ax1)
             plot_model_table(configs, ax2, modulo=True)
             ax2.set_title("Model configurations\nCNN: 15 blocks, UNet: bottleneck 4")
             plt.tight_layout()
             if args.save_dir:
                 os.makedirs(args.save_dir, exist_ok=True)
-                plt.savefig(os.path.join(args.save_dir, "training_time_histogram.png"))
+                plt.savefig(os.path.join(args.save_dir, "training_time_histogram_comparison.png"))
             plt.show()
 
             # Plot loss and FID for CNN and UNet models
             plt.figure(figsize=(30, 20))
             axes = [plt.subplot(2, 3, i + 1) for i in range(6)]
 
-            # Plot loss for CNN models on the first subplot
+            # Plot loss and FID for CNN models
             for i, config in enumerate(configs_CNN):
                 plot_loss(config, ax=axes[0], idx=i+1)
                 plot_fid(config, ax=axes[1], idx=i+1)
@@ -271,7 +193,7 @@ if __name__ == "__main__":
             plot_model_table(configs_CNN, axes[2])
             axes[2].set_title("Model configurations for CNN models with 15 blocks")
 
-            # Plot loss for UNet models on the second subplot
+            # Plot loss and FID for UNet models
             for i, config in enumerate(configs_UNet):
                 plot_loss(config, ax=axes[3], idx=i+1)
                 plot_fid(config, ax=axes[4], idx=i+1)
@@ -288,7 +210,7 @@ if __name__ == "__main__":
             
             if args.save_dir:
                 os.makedirs(args.save_dir, exist_ok=True)
-                plt.savefig(os.path.join(args.save_dir, "models_results.png"))
+                plt.savefig(os.path.join(args.save_dir, "models_results_comparison.png"))
             plt.show()
 
             # Plot diffusion results for CNN and UNet models
@@ -337,8 +259,21 @@ if __name__ == "__main__":
             plt.tight_layout()
             plt.show()
 
-            # Plot diffusion results
             if len(configs) > 1:
+                # Training time histogram
+                plt.figure(figsize=(30, 10))
+                ax1 = plt.subplot(1, 2, 1)
+                ax2 = plt.subplot(1, 2, 2)
+                plot_training_time_histogram(configs, ax1)
+                plot_model_table(configs, ax2)
+                ax2.set_title("Model configurations\nCNN: 15 blocks, UNet: bottleneck 4")
+                plt.tight_layout()
+                if args.save_dir:
+                    os.makedirs(args.save_dir, exist_ok=True)
+                    plt.savefig(os.path.join(args.save_dir, "training_time_histogram.png"))
+                plt.show()
+
+                # Plot diffusion results for all models
                 assert len(configs) % 2 == 0, "Number of models must be even"
                 model_columns = len(configs) // 2
                 table_columns = 4
@@ -362,17 +297,21 @@ if __name__ == "__main__":
                 fig.subplots_adjust(hspace=0.15, wspace=0.15)
                 if args.save_dir:
                     os.makedirs(args.save_dir, exist_ok=True)
-                    fig.savefig(os.path.join(args.save_dir, "diffusion_comparison.png"), bbox_inches="tight")
+                    fig.savefig(os.path.join(args.save_dir, "diffusion.png"), bbox_inches="tight")
                 plt.show()
             else:
+                # Plot diffusion results class by class for conditional model
                 if args.conditional:
                     plt.figure(figsize=(20, 6))
                     plt.suptitle("Conditional diffusion model")
                     for i in range(10):
                         plot_diffusion(configs[0], ax=plt.subplot(1, 10, i + 1), steps=50, idx=i+1, y=torch.tensor([i], device=device, dtype=torch.float32))
+                    if args.save_dir:
+                        os.makedirs(args.save_dir, exist_ok=True)
+                        plt.savefig(os.path.join(args.save_dir, "diffusion_conditional.png"))
                     plt.show()
 
-                    
+                # Plot diffusion result for single model
                 else:
                     model_columns = 1
                     table_columns = 4
@@ -386,13 +325,5 @@ if __name__ == "__main__":
                     fig.subplots_adjust(hspace=0.15, wspace=0.15)
                     if args.save_dir:
                         os.makedirs(args.save_dir, exist_ok=True)
-                        fig.savefig(os.path.join(args.save_dir, "diffusion_comparison.png"), bbox_inches="tight")
+                        fig.savefig(os.path.join(args.save_dir, "diffusion_single.png"), bbox_inches="tight")
                     plt.show()
-
-        
-
-        #for i, config in enumerate(configs):
-        #    plot_model_diffusion(config, save_dir=args.save_dir, steps=10, sigma_max=10)
-
-
-
