@@ -146,8 +146,8 @@ if __name__ == "__main__":
                 y = None
             model.eval()
             sigmas = build_sigma_schedule(steps=50, rho=7).to(device)
-            x = torch.randn(1, info.image_channels, info.image_size, info.image_size, device=device) * sigmas[0]
-            fake = diffusion_step(model, x, sigmas, sigma_data, y)
+            x = torch.randn(1, model_dict["img_channels"], model_dict["img_size"], model_dict["img_size"], device=device) * sigmas[0]
+            fake = diffusion_step(model, x, sigmas, model_dict["sigma_data"], y)
             img = float_to_float(fake)
             print(img.shape)
             img = img.mul(255).byte().squeeze(0)
