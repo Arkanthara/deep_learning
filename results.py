@@ -6,8 +6,10 @@ from diffusion import diffusion_step, build_sigma_schedule
 
 
 def load_config(model_name: str):
+    gpu = torch.cuda.is_available()
+    device = torch.device('cuda:0' if gpu else 'cpu')
     try:
-        return torch.load(model_name, weights_only=False)
+        return torch.load(model_name, weights_only=False, map_location=device)
     except FileNotFoundError:
         print("No model of name '" + model_name + "' found")
         exit(1)
